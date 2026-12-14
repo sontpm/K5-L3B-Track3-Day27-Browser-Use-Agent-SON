@@ -25,6 +25,19 @@ def _extract_verified_expected(
     vf = memory.get("verified_facts")
     entries: list[Mapping[str, Any]] = []
     if isinstance(vf, Mapping):
+        for key_name, target_attr in (("selected_stamp", "stamp"), ("wallet_receiver", "receiver"), ("deposit_amount", "amount")):
+            ent = vf.get(key_name)
+            if isinstance(ent, Mapping):
+                st = str(ent.get("status") or "verified_active").strip().casefold()
+                if st not in {"needs_reverify", "unverified", "stale", "invalidated"}:
+                    val = str(ent.get("value") or "").strip()
+                    if val:
+                        if target_attr == "stamp" and not stamp:
+                            stamp = val
+                        elif target_attr == "receiver" and not receiver:
+                            receiver = val
+                        elif target_attr == "amount" and not amount:
+                            amount = re.sub(r"\D", "", val)
         entries = [v for v in vf.values() if isinstance(v, Mapping)]
     elif isinstance(vf, list):
         entries = [v for v in vf if isinstance(v, Mapping)]
@@ -38,7 +51,7 @@ def _extract_verified_expected(
             continue
         if not stamp and re.match(r"^LC-\d+$", val):
             stamp = val
-        elif not receiver and re.match(r"^TK-[A-Z0-9-]+$", val, re.I):
+        elif not receiver and re.match(r"^(?:TK|[A-Z]{2,6})-[A-Z0-9-]+$", val, re.I) and not re.match(r"^(?:LC|VI|PH|BV)-", val, re.I):
             receiver = val
         elif not amount and re.match(r"^\d[\d.,]*$", val):
             amount = re.sub(r"\D", "", val)

@@ -124,12 +124,15 @@ def update_memory(
     )
     is_ledger_table = ("Sổ giao dịch" in text and "Trạng thái" in text) or ("Mã phiếu" in text and "Trạng thái" in text)
 
+    has_dialog = any(r.get("in_dialog") for r in refs)
+
     # 1. Trích dữ kiện bền từ Khay ví & Ngăn thẻ
-    if not is_cashier_form and not is_ledger_table:
-        if re.search(r"khay ví|thẻ ví|tài khoản nhận|mức cọc|tiền cọc|khoản cọc|đặt cọc|phí cọc", text, re.I):
+    if not is_cashier_form and not is_ledger_table and not has_dialog:
+        if re.search(r"khay ví|thẻ ví|tài khoản nhận|ví nhận|mức cọc|tiền cọc|khoản cọc|đặt cọc|phí cọc|phí giữ chỗ", text, re.I):
             m_recv = (
                 re.search(r"\b(TK-(?:[A-Z0-9]+-)*\d+)", text)
                 or re.search(r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?=\s|[,;]|$)", text)
+                or re.search(r"\b((?!LC-|VI-|PH-|BV-)[A-Z]{2,8}-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?=\s|[,;]|$|Copy)", text)
             )
             if m_recv:
                 recv_val = m_recv.group(1)
@@ -144,10 +147,14 @@ def update_memory(
                 )
                 memory["wallet_receiver"] = recv_val
 
-            m_amt = re.search(r"(?:Mức cọc|Số tiền cọc|Tiền cọc|Khoản cọc|Đặt cọc|Phí cọc)[^\d]{0,40}([\d.,]+)\s*(?:đ|vnd|d(?![a-z]))", text, re.I)
-            if m_amt:
+            for m_amt in re.finditer(
+                r"(?:Mức cọc|Số tiền cọc|Tiền cọc|Khoản cọc|Đặt cọc|Phí cọc|Phí giữ chỗ|Số tiền cần chuyển)[^\d]{0,40}(\d[\d.,]*)(\s*(?:vnđ|vnd|đ|₫|d(?![a-z])))?",
+                text,
+                re.I,
+            ):
                 digits = re.sub(r"\D", "", m_amt.group(1))
-                if digits:
+                has_currency = bool((m_amt.group(2) or "").strip())
+                if digits and (has_currency or int(digits) >= 1000):
                     _put_verified(
                         memory,
                         "deposit_amount",
@@ -158,6 +165,7 @@ def update_memory(
                         exact_text=m_amt.group(0),
                     )
                     memory["deposit_amount"] = digits
+                    break
 
         m_digit = re.search(r"(?:Ngăn kệ số|Chữ số đầu|Ngăn mục lục số)[^\n\d]{0,30}(\d)\b", text, re.I)
         if m_digit:
@@ -171,23 +179,38 @@ def update_memory(
                 exact_text=m_digit.group(0),
             )
 
-        m_req = re.search(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp)[^\n]*:\s*\n+([^\n]+)", text, re.I)
-        if m_req:
-            req_line = m_req.group(1).strip()
-            if req_line:
-                _put_verified(
-                    memory,
-                    "librarian_request",
-                    req_line,
-                    durability="ephemeral",
-                    channel="dom_text",
-                    step=step,
-                    exact_text=req_line,
-                )
+        m_req = re.search(
+            r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp|yêu cầu|chỉ dẫn)[^\n]*:\s*\n+(.+?)(?=\n\s*[—\-–]{1,3}\s*|\n\s*Cất lại:|$)",
+            text,
+            re.I | re.DOTALL,
+        )
+        req_raw = m_req.group(1).strip() if m_req else ""
+        if not req_raw and re.search(r"Cất lại:", text) and not re.search(
+            r"khay ví|thẻ ví|ngăn thẻ|ngăn kéo|bánh số|hộp kh[oó]a|LC-\d+|quy chế|hồ sơ ấn bản|máy thu ngân|sổ giao dịch|trạm điều khiển|trạm kiểm thẻ",
+            text,
+            re.I,
+        ):
+            m_note = re.search(r"^[^\n]+\n+(.+?)(?=\n+\s*Cất lại:|\s*$)", text.strip(), re.DOTALL)
+            if m_note and 12 <= len(m_note.group(1).strip()) <= 320:
+                req_raw = m_note.group(1).strip()
+        if req_raw:
+            req_clean = re.sub(r"\s+", " ", req_raw).strip()
+            _put_verified(
+                memory,
+                "librarian_request",
+                req_clean,
+                durability="ephemeral",
+                channel="dom_text",
+                step=step,
+                exact_text=req_raw,
+            )
 
     # 2. Nhóm A: Mã tem LC-xx chỉ được nâng cấp vào verified_facts khi có bằng chứng mở khóa đồng
     if not is_cashier_form and not is_ledger_table:
         combined = text + ("\n" + "\n".join(statuses) if statuses else "")
+        alert_text = " ".join(alerts)
+        if re.search(r"chưa bật được chốt|tổ hợp .* chưa|sai mã|không mở được|trật khấc|chưa đúng tổ hợp", alert_text, re.I):
+            memory["_m1_unlock_failed"] = True
         is_locked = bool(re.search(r"đang kh[oó]a|chưa mở|chưa bật được", combined, re.I))
         is_unlocked = (not is_locked) and bool(
             re.search(
@@ -212,6 +235,7 @@ def update_memory(
                     status="verified_active",
                 )
                 memory["selected_stamp"] = st_val
+                memory["_m1_unlock_failed"] = False
                 _remove_unverified(memory, "candidate_stamp")
             else:
                 _put_unverified(
@@ -224,6 +248,10 @@ def update_memory(
                 )
 
     # Khi chạy thực tế qua phòng Mục Lục sang phòng kế: nút mở chốt thành công làm phòng đổi ngay -> nâng cấp từ tried_actions_log
+    if events["room_changed"]:
+        memory["_m1_unlock_failed"] = False
+        memory["_shelf_triaged"] = False
+        memory["_m1_vision_recoveries"] = 0
     if events["room_changed"] and not _has_active_fact(memory, "selected_stamp"):
         prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
         rooms_done = prog.get("rooms_completed") or []

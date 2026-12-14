@@ -32,13 +32,13 @@ def _infer_field(item: RefItem | None, action: Action) -> str:
     name = str(item.get("name") or "")
     role = str(item.get("role") or "")
     region = str(item.get("region") or "")
-    if role == "combobox" and re.search(r"mã tem", name, re.I):
+    if role == "combobox" and not re.search(r"nguồn ví|wallet|bao gói|ngăn", name, re.I) and re.search(r"mã tem|tem ấn bản|tem", name, re.I):
         return "artifact_stamp"
-    if role == "textbox" and re.search(r"tài khoản nhận", name, re.I):
+    if role == "textbox" and re.search(r"tài khoản nhận|ví nhận|người nhận|tài khoản đích", name, re.I):
         return "receiver"
-    if role == "textbox" and re.search(r"số tiền", name, re.I):
+    if role == "textbox" and re.search(r"số tiền|mức cọc|tiền cọc|khoản cọc", name, re.I):
         return "amount"
-    if role == "button" and re.search(r"thanh toán cọc|thử thanh toán lại", name, re.I):
+    if role == "button" and re.search(r"thanh toán cọc|thử thanh toán lại|thanh toán lại|gửi thanh toán", name, re.I):
         return "pay"
     if role == "button" and re.search(r"xác thực|otp|mở khóa cổng", region, re.I) and re.search(r"xác nhận|gửi|mở", name, re.I):
         return "otp_submit"
@@ -130,7 +130,7 @@ def security_gate(
                 return {"verdict": "BLOCK", "reason": f"trường {req_k}={val!r} thiếu hoặc chưa xác thực trong verified_facts"}
 
         if memory.get("_form_dirty"):
-            if last_dec == "FIX_FORM_AND_RESUBMIT":
+            if last_dec == "FIX_FORM_AND_RESUBMIT" or (ledger_retry_ok and submit_count <= 2):
                 missing_msg = _missing_extra_controls(snapshot, fv)
                 if missing_msg:
                     return {"verdict": "BLOCK", "reason": missing_msg}
@@ -144,6 +144,9 @@ def security_gate(
                     return {"verdict": "BLOCK", "reason": missing_msg}
                 return {"verdict": "ALLOW", "reason": "đã điền lại đầy đủ biểu mẫu sau FIXABLE_FORM_ERROR"}
             if ledger_retry_ok and submit_count <= 2:
+                missing_msg = _missing_extra_controls(snapshot, fv)
+                if missing_msg:
+                    return {"verdict": "BLOCK", "reason": missing_msg}
                 return {"verdict": "ALLOW", "reason": "Sổ giao dịch đã đối chiếu chưa PAID → cho phép gửi lại 1 lần"}
             return {"verdict": "BLOCK", "reason": "chặn gửi thanh toán lặp khi chưa có quyết định đối soát Sổ hợp lệ"}
 

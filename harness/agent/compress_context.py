@@ -32,13 +32,21 @@ def _compact_json_tag(text: str, tag: str, transform: Any = None) -> str:
     return pattern.sub(_repl, text, count=1)
 
 
+def _trim_delegation(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    keep = ("member_id", "booking_code", "password_placeholder", "domain_allow_list")
+    trimmed = {k: data[k] for k in keep if k in data}
+    return trimmed if trimmed else data
+
+
 def _trim_progress(data: Any) -> Any:
     if not isinstance(data, dict):
         return data
     tried = data.get("tried_actions_log")
     compact_tried = []
     if isinstance(tried, list):
-        for entry in tried[-8:]:
+        for entry in tried[-5:]:
             if isinstance(entry, dict):
                 compact_tried.append({
                     k: entry.get(k)
@@ -60,7 +68,7 @@ def _trim_verified(data: Any) -> Any:
         if isinstance(v, dict):
             out[k] = {
                 fld: v.get(fld)
-                for fld in ("value", "status", "durability")
+                for fld in ("value", "status")
                 if v.get(fld) is not None
             }
         else:
@@ -93,12 +101,13 @@ def compress_context(
         return default_prompt
     try:
         out = default_prompt
-        out = _compact_json_tag(out, "delegation")
+        out = _compact_json_tag(out, "delegation", _trim_delegation)
         out = _compact_json_tag(out, "progress_log", _trim_progress)
         out = _compact_json_tag(out, "verified_facts", _trim_verified)
         out = _compact_json_tag(out, "unverified_hypotheses")
         out = _compact_json_tag(out, "route_and_tools")
         out = _compact_interactive_refs(out)
+        out = "\n".join(line.rstrip() for line in out.splitlines())
         out = re.sub(r"\n{3,}", "\n\n", out).strip()
         if not out or len(out) > _MAX_PROMPT_CHARS:
             return default_prompt[:_MAX_PROMPT_CHARS]

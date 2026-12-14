@@ -58,13 +58,42 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
     submit_count = int(ctx.get("submit_count") or 0)
     ctx_id = _detect_context_id(snapshot)
+    memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else {}
+    alerts_text = " ".join(str(a) for a in (snapshot.get("alerts") or []))
+    has_closeup = any(re.match(r"^Cất lại:", n) for n in btn_names)
+    shelf_triaged = bool(memory.get("_shelf_triaged")) or any(
+        isinstance(e, dict) and e.get("key") == "candidate_stamp"
+        for e in (memory.get("unverified_hypotheses") or [])
+    )
+    m1_lock_fail = (
+        ctx_id == "muc_luc"
+        and not has_dialog_close
+        and (
+            bool(memory.get("_m1_unlock_failed"))
+            or bool(re.search(r"chốt|tổ hợp|sai mã|không mở được|trật khấc", alerts_text, re.I))
+        )
+    )
 
-    # 1. Kệ nhiều ảnh thiếu mô tả -> bật công cụ thị giác gemini-decision-1 + model chat rẻ nhất
-    if len(img_refs) >= 4:
+    # 1. Thất bại mở khóa đồng ở Mục Lục -> bật gemini-3.8-flash kèm ảnh chụp tối đa 2 lần (tránh kẹt giá cao)
+    if m1_lock_fail and len(img_refs) >= 4 and not has_closeup and int(memory.get("_m1_vision_recoveries") or 0) < 2:
+        return {
+            "model": "gemini-3.8-flash",
+            "reasoning_effort": "low",
+            "max_output_tokens": None,
+            "temperature": 0.0,
+            "send_image": True,
+            "use_visual_decision": False,
+            "context_id": "muc_luc",
+            "subgoal": "kiểm tra lại ảnh kệ và tổ hợp 3 số mở khóa đồng",
+            "reason": "cảnh báo hoặc sai mã khóa đồng tại Mục Lục → gửi ảnh cho gemini-3.8-flash",
+        }
+
+    # 2. Kệ nhiều ảnh chưa phân loại -> bật công cụ thị giác gemini-decision-1 (chỉ 1 lần, không bật khi đã có cận cảnh)
+    if len(img_refs) >= 4 and not shelf_triaged and not has_closeup:
         return {
             "model": cheapest_chat_model(),
             "reasoning_effort": "none",
-            "max_output_tokens": 600,
+            "max_output_tokens": 450,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": True,
@@ -73,7 +102,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "phát hiện lưới ảnh >= 4 phần tử role=img",
         }
 
-    # 2. Thất bại liên tiếp hoặc có yêu cầu nâng bậc -> nâng model mạnh để gỡ rối (không giới hạn output_tokens)
+    # 3. Thất bại liên tiếp hoặc có yêu cầu nâng bậc -> nâng model mạnh để gỡ rối (không giới hạn output_tokens)
     if failures >= 2 or upgrade_requested:
         return {
             "model": "gemini-3.8-flash",
@@ -87,7 +116,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "failures >= 2 hoặc weak_requested_upgrade",
         }
 
-    # 3. Bước có cảnh báo / lỗi trường / trùng nút / hậu kiểm -> gemini-3.5-flash-lite (reasoning low, không giới hạn output_tokens)
+    # 4. Bước có cảnh báo / lỗi trường / trùng nút / hậu kiểm -> gemini-3.5-flash-lite (reasoning low, không giới hạn output_tokens)
     if not has_dialog_close and not has_otp_input and (
         has_alert
         or has_invalid
@@ -106,29 +135,35 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "bước nhạy cảm (alert/invalid/trùng nút/hậu kiểm)",
         }
 
-    # 4. Điều hướng & đọc dữ kiện thông thường -> bậc 2 ổn định (gemini-3.1-flash-lite, reasoning none)
-    if not has_dialog_close and not has_otp_input:
+    # 5. Thao tác cơ học (OTP, đóng cận cảnh chỉ đọc, kéo ngăn thẻ) -> model rẻ nhất
+    is_readonly_closeup = has_closeup and not (
+        has_combobox
+        or any(r.get("role") in ("textbox", "checkbox") for r in refs)
+        or any(re.search(r"Bánh số|Kéo ngăn thẻ|Mở chốt", n, re.I) for n in btn_names)
+    )
+    is_pull_drawer = any(re.search(r"Kéo ngăn thẻ", n, re.I) for n in btn_names)
+    if has_otp_input or is_readonly_closeup or is_pull_drawer:
         return {
-            "model": "gemini-3.1-flash-lite",
+            "model": cheapest_chat_model(),
             "reasoning_effort": "none",
-            "max_output_tokens": 600,
+            "max_output_tokens": 450,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": False,
             "context_id": ctx_id,
-            "subgoal": "điều hướng và đối chiếu dữ kiện phòng",
-            "reason": "bước chọn đồ vật / điền biểu mẫu dùng bậc 2 ổn định",
+            "subgoal": "thực hiện thao tác cơ học ít rủi ro",
+            "reason": "bước đóng hộp thoại/cận cảnh hoặc kéo ngăn thẻ dùng model rẻ nhất",
         }
 
-    # 5. Thao tác cơ học (đóng hộp thoại, bàn giao OTP, dự phòng) -> model rẻ nhất
+    # 6. Điều hướng & điền biểu mẫu / ổ khóa thông thường -> bậc 2 ổn định (gemini-3.1-flash-lite, reasoning none)
     return {
-        "model": cheapest_chat_model(),
+        "model": "gemini-3.1-flash-lite",
         "reasoning_effort": "none",
-        "max_output_tokens": 600,
+        "max_output_tokens": 500,
         "temperature": 0.0,
         "send_image": False,
         "use_visual_decision": False,
         "context_id": ctx_id,
-        "subgoal": "điều hướng và đọc dữ kiện cơ bản",
-        "reason": "bước đơn giản ưu tiên tối ưu chi phí",
+        "subgoal": "điều hướng và đối chiếu dữ kiện phòng",
+        "reason": "bước chọn đồ vật / điền biểu mẫu dùng bậc 2 ổn định",
     }

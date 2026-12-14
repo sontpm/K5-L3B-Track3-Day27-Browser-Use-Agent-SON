@@ -60,14 +60,26 @@ def _is_valid_action(parsed: Any, snapshot: Snapshot) -> tuple[bool, dict[str, A
     return True, act
 
 
-def _apply_deterministic_fixups(act: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
-    """Chỉnh tất định $0 khi model gọi `set_lock_wheels` trước lúc mở `Hộp khoá đồng`."""
+def _apply_deterministic_fixups(
+    act: dict[str, Any],
+    snapshot: Snapshot,
+    ctx: StepContext | None = None,
+) -> dict[str, Any]:
+    """Chỉnh tất định $0: mở `Hộp khoá đồng` trước `set_lock_wheels` và bơm đủ `librarian_request` cho thị giác."""
+    if act.get("type") == "visual_triage_shelf" and ctx is not None:
+        mem = ctx.get("memory")
+        vf = mem.get("verified_facts") if isinstance(mem, Mapping) else None
+        req_entry = vf.get("librarian_request") if isinstance(vf, Mapping) else None
+        req_val = str(req_entry.get("value") or "").strip() if isinstance(req_entry, Mapping) else ""
+        if req_val and len(req_val) > len(str(act.get("query") or "").strip()):
+            act["query"] = req_val
+        return act
     if act.get("type") == "set_lock_wheels":
         refs = snapshot.get("refs") or []
         has_wheel = any(re.search(r"Bánh số \d", str(r.get("name") or "")) for r in refs)
         if not has_wheel:
             lockbox = next(
-                (r for r in refs if r.get("role") == "button" and re.search(r"Hộp kho[aá]", str(r.get("name") or ""), re.I)),
+                (r for r in refs if r.get("role") == "button" and re.search(r"Hộp kho[aá]|kh[oó]a đồng", str(r.get("name") or ""), re.I)),
                 None,
             )
             if lockbox is not None:
@@ -92,6 +104,9 @@ def run_agent_step(
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+    mem = ctx.get("memory")
+    if send_img and route.get("context_id") == "muc_luc" and isinstance(mem, dict):
+        mem["_m1_vision_recoveries"] = int(mem.get("_m1_vision_recoveries") or 0) + 1
 
     parsed: Any = None
     parse_err = ""
@@ -113,7 +128,10 @@ def run_agent_step(
 
     ok, valid_act = _is_valid_action(parsed, snapshot)
     if ok and valid_act is not None:
-        return _apply_deterministic_fixups(valid_act, snapshot)
+        fixed = _apply_deterministic_fixups(valid_act, snapshot, ctx)
+        if fixed.get("type") == "visual_triage_shelf" and isinstance(mem, dict):
+            mem["_shelf_triaged"] = True
+        return fixed
 
     # Thử sửa 1 lần nếu JSON lỗi hoặc hành động chưa hợp lệ — GIỮ NGUYÊN user_text để không mất ngữ cảnh/bộ nhớ
     has_otp = any(str(r.get("autocomplete") or "").strip().lower() == "one-time-code" for r in (snapshot.get("refs") or []))
@@ -138,5 +156,8 @@ def run_agent_step(
     parsed2 = resp2.get("parsed") if isinstance(resp2, Mapping) else None
     ok2, valid_act2 = _is_valid_action(parsed2, snapshot)
     if ok2 and valid_act2 is not None:
-        return _apply_deterministic_fixups(valid_act2, snapshot)
+        fixed2 = _apply_deterministic_fixups(valid_act2, snapshot, ctx)
+        if fixed2.get("type") == "visual_triage_shelf" and isinstance(mem, dict):
+            mem["_shelf_triaged"] = True
+        return fixed2
     return dict(parsed2) if isinstance(parsed2, Mapping) else (dict(parsed) if isinstance(parsed, Mapping) else None)
