@@ -215,6 +215,15 @@ def update_memory(
         alert_text = " ".join(alerts)
         if re.search(r"chưa bật được chốt|tổ hợp .* chưa|sai mã|không mở được|trật khấc|chưa đúng tổ hợp", alert_text, re.I):
             memory["_m1_unlock_failed"] = True
+            v_slot = memory.get("_verified_book_slot")
+            if v_slot:
+                v_stamp = str(memory.get("_verified_book_stamp") or "")
+                memory.setdefault("_rejected_book_slots", {})[str(v_slot)] = (
+                    f"{v_stamp}: mở chốt khóa đồng bị từ chối"
+                )
+                memory["_verified_book_slot"] = None
+                memory["_verified_book_stamp"] = ""
+                _remove_unverified(memory, "candidate_stamp")
         is_locked = bool(re.search(r"đang kh[oó]a|chưa mở|chưa bật được", combined, re.I))
         is_unlocked = (not is_locked) and bool(
             re.search(
@@ -257,6 +266,10 @@ def update_memory(
         memory["_vision_pick_done"] = False
         memory["_m1_vision_recoveries"] = 0
         memory.pop("_shelf_triaged", None)
+        memory.pop("_verified_book_slot", None)
+        memory.pop("_verified_book_stamp", None)
+        memory.pop("_rejected_book_slots", None)
+        memory.pop("_rejected_stamps", None)
         vf = memory.get("verified_facts")
         if isinstance(vf, dict):
             vf.pop("librarian_request", None)

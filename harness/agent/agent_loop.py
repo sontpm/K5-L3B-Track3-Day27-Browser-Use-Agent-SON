@@ -152,6 +152,131 @@ def _apply_deterministic_fixups(
     return _attach_semantic_field(act, snapshot)
 
 
+def _extract_librarian_request(ctx: StepContext, user_text: str) -> str:
+    """Lấy mô tả yêu cầu thủ thư từ `<verified_facts>` hoặc `<room_context>`."""
+    mem = ctx.get("memory")
+    vf = mem.get("verified_facts") if isinstance(mem, Mapping) else None
+    req_ent = vf.get("librarian_request") if isinstance(vf, Mapping) else None
+    if isinstance(req_ent, Mapping):
+        val = str(req_ent.get("value") or "").strip()
+        if val:
+            return val
+    for m in re.finditer(r"^- \[([^\]]+)\]:\s*(.+)$", user_text, re.M):
+        lbl, body = m.group(1).strip(), m.group(2).strip()
+        if body and not re.search(
+            r"Ngăn thẻ|Cận cảnh|Ổ kho[aá]|Hộp kho[aá]|Khay ví|Hồ sơ|quy chế|Sổ giao dịch|Trạm",
+            lbl,
+            re.I,
+        ):
+            return body
+    return ""
+
+
+def _verify_book_closeup(
+    snapshot: Snapshot,
+    ctx: StepContext,
+    user_text: str,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Thẩm định ảnh cận cảnh cuốn sách bằng `gemini-3.8-flash` trước khi chạm `Hộp khoá đồng`."""
+    refs = snapshot.get("refs") or []
+    if len([r for r in refs if r.get("role") == "img"]) < 2:
+        return None
+    close_btn = next(
+        (r for r in refs if r.get("role") == "button" and re.match(r"^Cất lại:", str(r.get("name") or ""))),
+        None,
+    )
+    if close_btn is None:
+        return None
+    if any(r.get("role") in ("combobox", "textbox", "checkbox") for r in refs):
+        return None
+    if any(re.search(r"Bánh số \d", str(r.get("name") or "")) for r in refs):
+        return None
+
+    text = str(snapshot.get("text") or "")
+    m_st = re.search(r"\b(LC-\d{2,4})\b", text)
+    m_pos = re.search(r"vị trí\s+(\d)\b", text, re.I)
+    mem = ctx.get("memory")
+    if not m_st or not m_pos or not isinstance(mem, dict):
+        return None
+
+    pos = int(m_pos.group(1))
+    stamp = m_st.group(1)
+    rejected = mem.get("_rejected_book_slots") if isinstance(mem.get("_rejected_book_slots"), dict) else {}
+    if str(pos) in rejected or pos == mem.get("_verified_book_slot"):
+        return None
+
+    req_text = _extract_librarian_request(ctx, user_text)
+    if not req_text:
+        return None
+
+    if len(rejected) >= 5:
+        mem["_verified_book_slot"] = pos
+        mem["_verified_book_stamp"] = stamp
+        return {
+            "type": "click_ref",
+            "ref": close_btn["ref"],
+            "name": close_btn["name"],
+            "role": "button",
+            "region": close_btn.get("region", ""),
+            "reason": f"chọn vị trí cuối {pos} ({stamp}) sau khi loại 5 vị trí kia",
+        }
+
+    sys_verify = (
+        "Bạn là chuyên gia thẩm định thị giác ấn bản cổ. So sánh ảnh cận cảnh bìa sách lớn ở giữa màn hình với mô tả yêu cầu. "
+        "Kiểm tra TỪNG chi tiết: màu bìa, biểu tượng/họa tiết chính giữa, màu và vị trí dấu sáp niêm phong, "
+        "tình trạng nguyên vẹn (KHÔNG bị vỡ dấu sáp, KHÔNG bị dán băng/dấu hủy, KHÔNG bị rách/cháy/hư hại). "
+        "Chỉ trả về ĐÚNG 1 JSON OBJECT: {\"matches\": true/false, \"reason\": \"<ngắn gọn dưới 15 từ>\"}."
+    )
+    prompt_verify = (
+        f"Yêu cầu của thủ thư:\n{req_text}\n\n"
+        f"Ấn bản đang mở cận cảnh: vị trí {pos}, mã tem {stamp}.\n"
+        "Hãy kiểm tra kỹ ảnh chụp màn hình cận cảnh bìa sách và kết luận matches=true chỉ khi khớp TRỌN VẸN 100% mọi tiêu chí, "
+        "ngược lại matches=false và nêu rõ chi tiết sai lệch."
+    )
+    parsed: Any = None
+    try:
+        resp = llm_tools["call_chat"](
+            system_prompt=sys_verify,
+            user_text=prompt_verify,
+            model="gemini-3.8-flash",
+            reasoning_effort="low",
+            max_output_tokens=None,
+            temperature=0.0,
+            send_image=True,
+        )
+        parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ != "LLMContentError":
+            raise
+
+    if isinstance(parsed, Mapping) and parsed.get("matches") is False:
+        why = str(parsed.get("reason") or "không khớp chi tiết trên bìa").strip()[:100]
+        mem.setdefault("_rejected_book_slots", {})[str(pos)] = f"{stamp}: {why}"
+        rs = mem.setdefault("_rejected_stamps", [])
+        if isinstance(rs, list) and stamp not in rs:
+            rs.append(stamp)
+        uh = mem.get("unverified_hypotheses")
+        if isinstance(uh, list):
+            mem["unverified_hypotheses"] = [
+                e for e in uh if not (isinstance(e, Mapping) and e.get("key") == "candidate_stamp")
+            ]
+        reason = f"loại vị trí {pos} ({stamp}) do không khớp ảnh cận cảnh"
+    else:
+        mem["_verified_book_slot"] = pos
+        mem["_verified_book_stamp"] = stamp
+        reason = f"xác nhận cận cảnh vị trí {pos} ({stamp}) khớp mô tả"
+
+    return {
+        "type": "click_ref",
+        "ref": close_btn["ref"],
+        "name": close_btn["name"],
+        "role": "button",
+        "region": close_btn.get("region", ""),
+        "reason": reason,
+    }
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -161,6 +286,9 @@ def run_agent_step(
     """Thực thi vòng suy luận 1 bước bằng `llm_tools` (tối đa 2 lần gọi/bước khi cần sửa JSON)."""
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
+    verified_close = _verify_book_closeup(snapshot, ctx, user_text, llm_tools)
+    if verified_close is not None:
+        return verified_close
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
     mem = ctx.get("memory")
     if send_img and route.get("context_id") == "muc_luc" and isinstance(mem, dict):

@@ -72,6 +72,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     has_closeup = any(re.match(r"^Cất lại:", n) for n in btn_names)
     has_shelf = len(img_refs) >= 2
     has_form_inputs = any(r.get("role") in ("textbox", "combobox") for r in refs)
+    has_rejected_books = bool(memory.get("_rejected_book_slots"))
+    has_verified_book = bool(memory.get("_verified_book_slot"))
     m1_lock_fail = (
         ctx_id == "muc_luc"
         and not has_dialog_close
@@ -81,13 +83,13 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         )
     )
 
-    # 1. Thất bại mở khóa đồng ở Mục Lục sau khi đã chọn kệ -> bật gemini-3.8-flash kèm ảnh (tối đa 2 lần)
+    # 1. Thất bại mở khóa đồng hoặc đã loại bản mồi trên kệ -> bật gemini-3.8-flash kèm ảnh (tối đa 5 lượt)
     if (
-        m1_lock_fail
+        (m1_lock_fail or (has_rejected_books and not has_verified_book))
         and has_shelf
         and not has_closeup
         and bool(memory.get("_vision_pick_done"))
-        and int(memory.get("_m1_vision_recoveries") or 0) < 2
+        and int(memory.get("_m1_vision_recoveries") or 0) < 5
     ):
         return {
             "model": "gemini-3.8-flash",

@@ -101,6 +101,30 @@ def compress_context(
         out = _compact_json_tag(out, "verified_facts", _trim_verified)
         out = _compact_json_tag(out, "unverified_hypotheses")
         out = _compact_json_tag(out, "route_and_tools")
+        if isinstance(mem, dict):
+            rejected = mem.get("_rejected_book_slots")
+            verified_slot = mem.get("_verified_book_slot")
+            audit_block = ""
+            if verified_slot:
+                v_stamp = str(mem.get("_verified_book_stamp") or "")
+                audit_block = (
+                    "<visual_audit>\n"
+                    f"ĐÃ XÁC MINH THỊ GIÁC CẬN CẢNH KHỚP: vị trí {verified_slot} ({v_stamp}) "
+                    "→ hãy mở Hộp khoá đồng và đặt mã <drawer_digit><XX>.\n"
+                    "</visual_audit>"
+                )
+            elif isinstance(rejected, dict) and rejected:
+                untried = [i for i in range(1, 7) if str(i) not in rejected]
+                rej_str = json.dumps(rejected, ensure_ascii=False, separators=(",", ":"))
+                audit_block = (
+                    "<visual_audit>\n"
+                    f"CÁC VỊ TRÍ ĐÃ LOẠI (KHÔNG chọn lại & KHÔNG mở Hộp khoá đồng với mã cũ): {rej_str}. "
+                    f"Các vị trí chưa thử trên kệ (hàng trên 1-2-3 trái→phải, hàng dưới 4-5-6 trái→phải): {untried}. "
+                    "Bỏ qua vision_shelf_result cũ, hãy nhìn ảnh giá sách và bấm chọn 1 vị trí chưa thử khớp Tờ dặn nhất!\n"
+                    "</visual_audit>"
+                )
+            if audit_block and "</route_and_tools>" in out:
+                out = out.replace("</route_and_tools>", f"</route_and_tools>\n\n{audit_block}", 1)
         out = _compact_interactive_refs(out)
         out = "\n".join(line.rstrip() for line in out.splitlines())
         out = re.sub(r"\n{3,}", "\n\n", out).strip()

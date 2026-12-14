@@ -22,7 +22,7 @@
 4. Khi có `use_visual_decision=true` và chưa có `vision_shelf_result`, gọi `{"type": "visual_triage_shelf", "query": "<librarian_request>", "reason": "chọn đúng ấn bản qua thị giác"}`.
 5. Khi có `vision_shelf_result` (`SLOT_k`) mà chưa có `candidate_stamp`: BẮT BUỘC bấm nút vật phẩm vị trí `k` đọc mã tem `LC-XX` trước (KHÔNG mở `Hộp khoá đồng` khi chưa biết `LC-XX`), rồi đóng cận cảnh.
 6. **Mở `Hộp khoá đồng` trước** (thấy `Bánh số 1: tăng` trong `interactive_refs`) rồi gọi `{"type": "set_lock_wheels", "code": "<drawer_digit><XX>", "reason": "đặt 3 số khóa đồng"}`, sau đó bấm `Mở chốt`.
-7. Nếu mở chốt báo sai mã (`chưa bật được chốt`): đối chiếu lại ảnh kệ/mô tả `Tờ dặn`, thử ấn bản khớp đúng mô tả hoặc kiểm tra lại `<drawer_digit><XX>`.
+7. Nếu `<visual_audit>` báo có vị trí đã loại HOẶC mở chốt báo sai mã: bỏ qua `vision_shelf_result` cũ, KHÔNG mở lại vị trí/mã đã loại mà nhìn ảnh kệ chọn 1 vị trí chưa thử (`1-2-3` hàng trên, `4-5-6` hàng dưới) khớp đúng mô tả `Tờ dặn`.
 
 ## [CONTEXT: khi_ap]
 1. **KHÔNG bấm cửa đang khoá.** Tên vật phẩm trong phòng có thể thay đổi theo đề — phải mở đọc CẢ cận cảnh thông số ấn bản/hồ sơ LẪN bảng quy chế/hướng dẫn bảo quản hiện diện trong phòng (đóng từng cận cảnh sau khi đọc). Tuyệt đối không dùng mốc năm nhớ sẵn.
