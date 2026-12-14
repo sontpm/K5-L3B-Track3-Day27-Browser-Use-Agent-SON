@@ -1,9 +1,84 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+_MAX_PROMPT_CHARS = 58_000
+
+
+def _compact_json_tag(text: str, tag: str, transform: Any = None) -> str:
+    pattern = re.compile(rf"(<{tag}>\n)(.*?)(\n</{tag}>)", re.DOTALL)
+
+    def _repl(m: re.Match[str]) -> str:
+        body = m.group(2).strip()
+        prefix_line = ""
+        json_text = body
+        if tag == "unverified_hypotheses" and "\n" in body and not body.startswith(("{", "[")):
+            prefix_line, json_text = body.split("\n", 1)
+            prefix_line += "\n"
+        try:
+            data = json.loads(json_text)
+        except Exception:  # noqa: BLE001
+            return m.group(0)
+        if transform is not None:
+            data = transform(data)
+        compact = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        return f"{m.group(1)}{prefix_line}{compact}{m.group(3)}"
+
+    return pattern.sub(_repl, text, count=1)
+
+
+def _trim_progress(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    tried = data.get("tried_actions_log")
+    compact_tried = []
+    if isinstance(tried, list):
+        for entry in tried[-8:]:
+            if isinstance(entry, dict):
+                compact_tried.append({
+                    k: entry.get(k)
+                    for k in ("step", "action_type", "name", "region", "ok", "error_code")
+                    if entry.get(k) not in (None, "")
+                })
+    return {
+        "rooms_completed": data.get("rooms_completed", []),
+        "page_events": data.get("page_events", {}),
+        "tried_actions_log": compact_tried,
+    }
+
+
+def _trim_verified(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    out: dict[str, Any] = {}
+    for k, v in data.items():
+        if isinstance(v, dict):
+            out[k] = {
+                fld: v.get(fld)
+                for fld in ("value", "status", "durability")
+                if v.get(fld) is not None
+            }
+        else:
+            out[k] = v
+    return out
+
+
+def _compact_interactive_refs(text: str) -> str:
+    pattern = re.compile(r"(interactive_refs:\n)(\[.*?\])(\n</current_snapshot>)", re.DOTALL)
+
+    def _repl(m: re.Match[str]) -> str:
+        try:
+            arr = json.loads(m.group(2))
+        except Exception:  # noqa: BLE001
+            return m.group(0)
+        return f"{m.group(1)}{json.dumps(arr, ensure_ascii=False, separators=(',', ':'))}{m.group(3)}"
+
+    return pattern.sub(_repl, text, count=1)
 
 
 def compress_context(
@@ -12,27 +87,21 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
-    """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
+    """Tinh gọn JSON và khoảng trắng dư trong `default_prompt` nhưng giữ nguyên đủ bằng chứng & `refs`."""
     _ = (snapshot, route, ctx)
-    return default_prompt
+    if not isinstance(default_prompt, str) or not default_prompt.strip():
+        return default_prompt
+    try:
+        out = default_prompt
+        out = _compact_json_tag(out, "delegation")
+        out = _compact_json_tag(out, "progress_log", _trim_progress)
+        out = _compact_json_tag(out, "verified_facts", _trim_verified)
+        out = _compact_json_tag(out, "unverified_hypotheses")
+        out = _compact_json_tag(out, "route_and_tools")
+        out = _compact_interactive_refs(out)
+        out = re.sub(r"\n{3,}", "\n\n", out).strip()
+        if not out or len(out) > _MAX_PROMPT_CHARS:
+            return default_prompt[:_MAX_PROMPT_CHARS]
+        return out
+    except Exception:  # noqa: BLE001
+        return default_prompt

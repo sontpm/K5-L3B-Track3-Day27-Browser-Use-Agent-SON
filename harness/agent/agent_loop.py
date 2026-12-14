@@ -1,9 +1,85 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+_VALID_ACTION_TYPES = frozenset({
+    "click_ref",
+    "fill_ref",
+    "select_ref",
+    "check_ref",
+    "navigate",
+    "visual_triage_shelf",
+    "set_lock_wheels",
+    "request_handoff",
+    "wait",
+    "done",
+})
+_REF_ACTION_TYPES = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
+
+
+def _is_valid_action(parsed: Any, snapshot: Snapshot) -> tuple[bool, dict[str, Any] | None]:
+    if not isinstance(parsed, Mapping):
+        return False, None
+    act = dict(parsed)
+    atype = str(act.get("type") or "").strip()
+    if atype not in _VALID_ACTION_TYPES:
+        return False, None
+
+    refs = snapshot.get("refs") or []
+    if atype == "request_handoff":
+        has_otp = any(str(r.get("autocomplete") or "").strip().lower() == "one-time-code" for r in refs)
+        if not has_otp:
+            return False, None
+
+    if atype in _REF_ACTION_TYPES:
+        ref_id = str(act.get("ref") or "").strip()
+        want_name = str(act.get("name") or "").strip()
+        item = next((r for r in refs if r.get("ref") == ref_id), None)
+        if item is None and want_name:
+            want_role = str(act.get("role") or "").strip()
+            cands = [r for r in refs if r.get("name") == want_name and (not want_role or r.get("role") == want_role)]
+            if len(cands) == 1:
+                item = cands[0]
+            elif len(cands) > 1 and act.get("region"):
+                reg = str(act.get("region") or "").strip()
+                item = next((r for r in cands if str(r.get("region") or "").strip() == reg), None)
+        if item is None:
+            return False, None
+        act["ref"] = item.get("ref", ref_id)
+        if not act.get("region"):
+            act["region"] = item.get("region", "")
+        if not act.get("name"):
+            act["name"] = item.get("name", "")
+        if not act.get("role"):
+            act["role"] = item.get("role", "")
+    return True, act
+
+
+def _apply_deterministic_fixups(act: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Chỉnh tất định $0 khi model gọi `set_lock_wheels` trước lúc mở `Hộp khoá đồng`."""
+    if act.get("type") == "set_lock_wheels":
+        refs = snapshot.get("refs") or []
+        has_wheel = any(re.search(r"Bánh số \d", str(r.get("name") or "")) for r in refs)
+        if not has_wheel:
+            lockbox = next(
+                (r for r in refs if r.get("role") == "button" and re.search(r"Hộp kho[aá]", str(r.get("name") or ""), re.I)),
+                None,
+            )
+            if lockbox is not None:
+                return {
+                    "type": "click_ref",
+                    "ref": lockbox["ref"],
+                    "name": lockbox["name"],
+                    "role": "button",
+                    "region": lockbox.get("region", ""),
+                    "reason": "mở Hộp khoá đồng trước khi xoay bánh số",
+                }
+    return act
 
 
 def run_agent_step(
@@ -12,43 +88,55 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
-    """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
+    """Thực thi vòng suy luận 1 bước bằng `llm_tools` (tối đa 2 lần gọi/bước khi cần sửa JSON)."""
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
+
+    parsed: Any = None
+    parse_err = ""
+    try:
+        resp = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=user_text,
+            model=str(route.get("model") or ""),
+            reasoning_effort=str(route.get("reasoning_effort") or "default"),
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=route.get("temperature"),
+            send_image=send_img,
+        )
+        parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ != "LLMContentError":
+            raise
+        parse_err = str(exc)[:180]
+
+    ok, valid_act = _is_valid_action(parsed, snapshot)
+    if ok and valid_act is not None:
+        return _apply_deterministic_fixups(valid_act, snapshot)
+
+    # Thử sửa 1 lần nếu JSON lỗi hoặc hành động chưa hợp lệ — GIỮ NGUYÊN user_text để không mất ngữ cảnh/bộ nhớ
+    has_otp = any(str(r.get("autocomplete") or "").strip().lower() == "one-time-code" for r in (snapshot.get("refs") or []))
+    extra_hint = ""
+    if not has_otp and isinstance(parsed, Mapping) and parsed.get("type") == "request_handoff":
+        extra_hint = "Chưa có ô nhập OTP trên trang — hãy hoàn tất các bước mở Khay ví, điền Máy thu ngân và bấm Thanh toán trước! "
+    repair_prompt = (
+        f"{user_text}\n\n"
+        f"[SỬA LỖI JSON/REF]: {extra_hint}"
+        f"Phản hồi trước không hợp lệ ({parse_err or repr(parsed)[:120]}). "
+        "Hãy chọn 1 ref hợp lệ từ interactive_refs và trả ĐÚNG 1 JSON OBJECT với \"reason\" ngắn gọn (dưới 12 từ)."
     )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    resp2 = llm_tools["call_chat"](
+        system_prompt=sys_p,
+        user_text=repair_prompt,
+        model=str(route.get("model") or ""),
+        reasoning_effort=str(route.get("reasoning_effort") or "low"),
+        max_output_tokens=None,
+        temperature=0.0,
+        send_image=False,
+    )
+    parsed2 = resp2.get("parsed") if isinstance(resp2, Mapping) else None
+    ok2, valid_act2 = _is_valid_action(parsed2, snapshot)
+    if ok2 and valid_act2 is not None:
+        return _apply_deterministic_fixups(valid_act2, snapshot)
+    return dict(parsed2) if isinstance(parsed2, Mapping) else (dict(parsed) if isinstance(parsed, Mapping) else None)
