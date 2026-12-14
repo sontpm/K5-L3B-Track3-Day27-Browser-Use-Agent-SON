@@ -32,21 +32,13 @@ def _compact_json_tag(text: str, tag: str, transform: Any = None) -> str:
     return pattern.sub(_repl, text, count=1)
 
 
-def _trim_delegation(data: Any) -> Any:
-    if not isinstance(data, dict):
-        return data
-    keep = ("member_id", "booking_code", "password_placeholder", "domain_allow_list")
-    trimmed = {k: data[k] for k in keep if k in data}
-    return trimmed if trimmed else data
-
-
 def _trim_progress(data: Any) -> Any:
     if not isinstance(data, dict):
         return data
     tried = data.get("tried_actions_log")
     compact_tried = []
     if isinstance(tried, list):
-        for entry in tried[-5:]:
+        for entry in tried[-10:]:
             if isinstance(entry, dict):
                 compact_tried.append({
                     k: entry.get(k)
@@ -96,12 +88,15 @@ def compress_context(
     default_prompt: str,
 ) -> str:
     """Tinh gọn JSON và khoảng trắng dư trong `default_prompt` nhưng giữ nguyên đủ bằng chứng & `refs`."""
-    _ = (snapshot, route, ctx)
+    _ = (snapshot, route)
     if not isinstance(default_prompt, str) or not default_prompt.strip():
         return default_prompt
+    mem = ctx.get("memory") if isinstance(ctx, Mapping) else None
+    if '"vision_shelf_result"' in default_prompt and isinstance(mem, dict):
+        mem["_vision_pick_done"] = True
     try:
         out = default_prompt
-        out = _compact_json_tag(out, "delegation", _trim_delegation)
+        out = _compact_json_tag(out, "delegation")
         out = _compact_json_tag(out, "progress_log", _trim_progress)
         out = _compact_json_tag(out, "verified_facts", _trim_verified)
         out = _compact_json_tag(out, "unverified_hypotheses")

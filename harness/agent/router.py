@@ -21,19 +21,28 @@ def _detect_context_id(snapshot: Snapshot) -> str | None:
         if not _DOOR_NAME_RE.search(str(r.get("name") or ""))
     )
 
+    option_labels = " | ".join(
+        str(o) for r in refs for o in (r.get("options") or [])
+    )
+    page_text = str(snapshot.get("text") or "")
+
     if len(img_refs) >= 4 or re.search(
         r"Hộp kho[aá]|Ngăn thẻ|Tờ dặn|Bánh số|Đèn|Mở chốt|Giá trưng bày|vật phẩm vị trí",
         non_door_labels,
         re.I,
     ):
         return "muc_luc"
-    if re.search(r"quy chế|khí áp|Hồ sơ|bao gói|Ngăn Tủ|Trạm điều khiển|tủ kính", non_door_labels, re.I):
-        return "khi_ap"
-    if has_otp or re.search(
-        r"Máy thu ngân|Khay ví|sổ giao dịch|Thanh toán|đặt cọc|biên lai|Nguồn ví|Cam kết|OTP",
+    if re.search(
+        r"quy chế|khí áp|Hồ sơ|bao gói|Ngăn Tủ|Trạm điều khiển|tủ kính|Cụm điều khiển khí áp",
         non_door_labels,
         re.I,
-    ):
+    ) or re.search(r"Chọn phương thức|Chọn ngăn tủ", option_labels, re.I):
+        return "khi_ap"
+    if has_otp or re.search(
+        r"Máy thu ngân|Khay ví|sổ giao dịch|Thanh toán|đặt cọc|biên lai|Nguồn ví|Cam kết|OTP|Biểu mẫu đặt cọc|Copy tài khoản nhận cọc",
+        non_door_labels,
+        re.I,
+    ) or re.search(r"THẺ VÍ THÀNH VIÊN|Mức cọc quy định", page_text, re.I):
         return "thu_ngan"
     if has_pw or re.search(r"Trạm kiểm thẻ|Đăng nhập|phiếu hẹn|thành viên", non_door_labels, re.I):
         return "tien_sanh"
@@ -61,10 +70,6 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else {}
     alerts_text = " ".join(str(a) for a in (snapshot.get("alerts") or []))
     has_closeup = any(re.match(r"^Cất lại:", n) for n in btn_names)
-    shelf_triaged = bool(memory.get("_shelf_triaged")) or any(
-        isinstance(e, dict) and e.get("key") == "candidate_stamp"
-        for e in (memory.get("unverified_hypotheses") or [])
-    )
     m1_lock_fail = (
         ctx_id == "muc_luc"
         and not has_dialog_close
@@ -74,8 +79,14 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         )
     )
 
-    # 1. Thất bại mở khóa đồng ở Mục Lục -> bật gemini-3.8-flash kèm ảnh chụp tối đa 2 lần (tránh kẹt giá cao)
-    if m1_lock_fail and len(img_refs) >= 4 and not has_closeup and int(memory.get("_m1_vision_recoveries") or 0) < 2:
+    # 1. Thất bại mở khóa đồng ở Mục Lục sau khi đã chọn kệ -> bật gemini-3.8-flash kèm ảnh (tối đa 2 lần)
+    if (
+        m1_lock_fail
+        and len(img_refs) >= 4
+        and not has_closeup
+        and bool(memory.get("_vision_pick_done"))
+        and int(memory.get("_m1_vision_recoveries") or 0) < 2
+    ):
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "low",
@@ -88,18 +99,18 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "cảnh báo hoặc sai mã khóa đồng tại Mục Lục → gửi ảnh cho gemini-3.8-flash",
         }
 
-    # 2. Kệ nhiều ảnh chưa phân loại -> bật công cụ thị giác gemini-decision-1 (chỉ 1 lần, không bật khi đã có cận cảnh)
-    if len(img_refs) >= 4 and not shelf_triaged and not has_closeup:
+    # 2. Kệ nhiều ảnh -> luôn giữ use_visual_decision=True với gemini-3.1-flash-lite để tránh BLIND_VISUAL_PICK và xoay nhầm khóa
+    if len(img_refs) >= 4 and not has_closeup:
         return {
-            "model": cheapest_chat_model(),
+            "model": "gemini-3.1-flash-lite",
             "reasoning_effort": "none",
-            "max_output_tokens": 450,
+            "max_output_tokens": 500,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": True,
             "context_id": "muc_luc",
-            "subgoal": "nhận diện ấn bản trên kệ ảnh bằng gemini-decision-1",
-            "reason": "phát hiện lưới ảnh >= 4 phần tử role=img",
+            "subgoal": "nhận diện ấn bản và điều phối lấy tem/mở khóa ở Mục Lục",
+            "reason": "phát hiện lưới ảnh >= 4 phần tử role=img (giữ use_visual_decision=True cùng gemini-3.1-flash-lite)",
         }
 
     # 3. Thất bại liên tiếp hoặc có yêu cầu nâng bậc -> nâng model mạnh để gỡ rối (không giới hạn output_tokens)
@@ -135,14 +146,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "bước nhạy cảm (alert/invalid/trùng nút/hậu kiểm)",
         }
 
-    # 5. Thao tác cơ học (OTP, đóng cận cảnh chỉ đọc, kéo ngăn thẻ) -> model rẻ nhất
-    is_readonly_closeup = has_closeup and not (
-        has_combobox
-        or any(r.get("role") in ("textbox", "checkbox") for r in refs)
-        or any(re.search(r"Bánh số|Kéo ngăn thẻ|Mở chốt", n, re.I) for n in btn_names)
-    )
+    # 5. Thao tác cơ học thực sự an toàn (bàn giao OTP, kéo ngăn thẻ) -> model rẻ nhất
     is_pull_drawer = any(re.search(r"Kéo ngăn thẻ", n, re.I) for n in btn_names)
-    if has_otp_input or is_readonly_closeup or is_pull_drawer:
+    if has_otp_input or is_pull_drawer:
         return {
             "model": cheapest_chat_model(),
             "reasoning_effort": "none",
@@ -152,7 +158,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "use_visual_decision": False,
             "context_id": ctx_id,
             "subgoal": "thực hiện thao tác cơ học ít rủi ro",
-            "reason": "bước đóng hộp thoại/cận cảnh hoặc kéo ngăn thẻ dùng model rẻ nhất",
+            "reason": "bước bàn giao OTP hoặc kéo ngăn thẻ dùng model rẻ nhất",
         }
 
     # 6. Điều hướng & điền biểu mẫu / ổ khóa thông thường -> bậc 2 ổn định (gemini-3.1-flash-lite, reasoning none)

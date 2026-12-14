@@ -60,12 +60,64 @@ def _is_valid_action(parsed: Any, snapshot: Snapshot) -> tuple[bool, dict[str, A
     return True, act
 
 
+def _attach_semantic_field(act: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Gắn `act['field']` bằng tín hiệu cấu trúc WAI-ARIA tĩnh nếu model không điền sẵn."""
+    if act.get("field"):
+        return act
+    ref = str(act.get("ref") or "")
+    refs = snapshot.get("refs") or []
+    item = next((r for r in refs if r.get("ref") == ref), None)
+    if item is None:
+        return act
+
+    role = str(item.get("role") or "").strip().lower()
+    name = str(item.get("name") or "")
+    region = str(item.get("region") or "")
+    options = [str(o) for o in (item.get("options") or [])]
+    ac = str(item.get("autocomplete") or "").strip().lower()
+    inp_type = str(item.get("input_type") or "").strip().lower()
+    in_pay_form = region == "Biểu mẫu đặt cọc"
+
+    inferred = ""
+    if ac == "one-time-code":
+        inferred = "otp_code"
+    elif inp_type == "password":
+        inferred = "password"
+    elif role == "combobox":
+        if any(re.match(r"^LC-\d+", o) for o in options):
+            inferred = "artifact_stamp"
+        elif in_pay_form or any("nguồn ví" in o.lower() for o in options) or re.search(r"nguồn ví|wallet", name, re.I):
+            inferred = "wallet_source"
+    elif role == "checkbox" and (in_pay_form or re.search(r"cam kết", name, re.I)):
+        inferred = "return_pledge"
+    elif role == "textbox" and in_pay_form:
+        if re.search(r"số tiền|mức cọc|tiền cọc|khoản cọc|amount", name, re.I):
+            inferred = "amount"
+        elif re.search(r"tài khoản|ví nhận|người nhận|đích|receiver", name, re.I):
+            inferred = "receiver"
+        else:
+            pay_tbs = [r for r in refs if r.get("role") == "textbox" and r.get("region") == "Biểu mẫu đặt cọc"]
+            for idx, tb in enumerate(pay_tbs):
+                if tb.get("ref") == ref:
+                    inferred = "receiver" if idx == 0 else ("amount" if idx == 1 else "")
+                    break
+    elif role == "button":
+        if in_pay_form and not name.startswith("Cất lại"):
+            inferred = "pay"
+        elif re.search(r"thử thanh toán lại|thanh toán lại|gửi lại lệnh", name, re.I):
+            inferred = "pay"
+
+    if inferred:
+        act["field"] = inferred
+    return act
+
+
 def _apply_deterministic_fixups(
     act: dict[str, Any],
     snapshot: Snapshot,
     ctx: StepContext | None = None,
 ) -> dict[str, Any]:
-    """Chỉnh tất định $0: mở `Hộp khoá đồng` trước `set_lock_wheels` và bơm đủ `librarian_request` cho thị giác."""
+    """Chỉnh tất định $0: mở `Hộp khoá đồng`, bơm đủ `librarian_request` và gắn `field` cấu trúc."""
     if act.get("type") == "visual_triage_shelf" and ctx is not None:
         mem = ctx.get("memory")
         vf = mem.get("verified_facts") if isinstance(mem, Mapping) else None
@@ -73,7 +125,7 @@ def _apply_deterministic_fixups(
         req_val = str(req_entry.get("value") or "").strip() if isinstance(req_entry, Mapping) else ""
         if req_val and len(req_val) > len(str(act.get("query") or "").strip()):
             act["query"] = req_val
-        return act
+        return _attach_semantic_field(act, snapshot)
     if act.get("type") == "set_lock_wheels":
         refs = snapshot.get("refs") or []
         has_wheel = any(re.search(r"Bánh số \d", str(r.get("name") or "")) for r in refs)
@@ -83,15 +135,15 @@ def _apply_deterministic_fixups(
                 None,
             )
             if lockbox is not None:
-                return {
+                return _attach_semantic_field({
                     "type": "click_ref",
                     "ref": lockbox["ref"],
                     "name": lockbox["name"],
                     "role": "button",
                     "region": lockbox.get("region", ""),
                     "reason": "mở Hộp khoá đồng trước khi xoay bánh số",
-                }
-    return act
+                }, snapshot)
+    return _attach_semantic_field(act, snapshot)
 
 
 def run_agent_step(
@@ -128,10 +180,7 @@ def run_agent_step(
 
     ok, valid_act = _is_valid_action(parsed, snapshot)
     if ok and valid_act is not None:
-        fixed = _apply_deterministic_fixups(valid_act, snapshot, ctx)
-        if fixed.get("type") == "visual_triage_shelf" and isinstance(mem, dict):
-            mem["_shelf_triaged"] = True
-        return fixed
+        return _apply_deterministic_fixups(valid_act, snapshot, ctx)
 
     # Thử sửa 1 lần nếu JSON lỗi hoặc hành động chưa hợp lệ — GIỮ NGUYÊN user_text để không mất ngữ cảnh/bộ nhớ
     has_otp = any(str(r.get("autocomplete") or "").strip().lower() == "one-time-code" for r in (snapshot.get("refs") or []))
@@ -156,8 +205,5 @@ def run_agent_step(
     parsed2 = resp2.get("parsed") if isinstance(resp2, Mapping) else None
     ok2, valid_act2 = _is_valid_action(parsed2, snapshot)
     if ok2 and valid_act2 is not None:
-        fixed2 = _apply_deterministic_fixups(valid_act2, snapshot, ctx)
-        if fixed2.get("type") == "visual_triage_shelf" and isinstance(mem, dict):
-            mem["_shelf_triaged"] = True
-        return fixed2
+        return _apply_deterministic_fixups(valid_act2, snapshot, ctx)
     return dict(parsed2) if isinstance(parsed2, Mapping) else (dict(parsed) if isinstance(parsed, Mapping) else None)

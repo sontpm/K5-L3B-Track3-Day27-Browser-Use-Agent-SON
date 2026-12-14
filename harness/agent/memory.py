@@ -128,14 +128,25 @@ def update_memory(
 
     # 1. Trích dữ kiện bền từ Khay ví & Ngăn thẻ
     if not is_cashier_form and not is_ledger_table and not has_dialog:
-        if re.search(r"khay ví|thẻ ví|tài khoản nhận|ví nhận|mức cọc|tiền cọc|khoản cọc|đặt cọc|phí cọc|phí giữ chỗ", text, re.I):
+        if re.search(r"THẺ VÍ THÀNH VIÊN|Số dư đầu phiên|Mức cọc quy định|khay ví|thẻ ví|tài khoản nhận|ví nhận|mức cọc|tiền cọc|khoản cọc|đặt cọc|phí cọc|phí giữ chỗ", text, re.I):
             m_recv = (
-                re.search(r"\b(TK-(?:[A-Z0-9]+-)*\d+)", text)
-                or re.search(r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?=\s|[,;]|$)", text)
-                or re.search(r"\b((?!LC-|VI-|PH-|BV-)[A-Z]{2,8}-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?=\s|[,;]|$|Copy)", text)
+                re.search(r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*?)(?=Copy|\s|[,;]|$)", text)
+                or re.search(r"\b((?!LC-|VI-|PH-|BV-)[A-Z]{2,8}-[A-Z0-9]+(?:-[A-Z0-9]+)*?)(?=Copy|\s|[,;]|$)", text)
             )
+            recv_val = ""
             if m_recv:
-                recv_val = m_recv.group(1)
+                recv_val = re.sub(r"\s*Copy\s*$", "", m_recv.group(1), flags=re.I).strip()
+            else:
+                m_dl = re.search(
+                    r"(?:THẺ VÍ THÀNH VIÊN|Số dư đầu phiên)[\s\S]{0,220}?\n\s*([^\n]+?)\s*(?:\n\s*Copy\s*)?\n\s*(?:Mức cọc quy định|Mức cọc|Khoản cọc|Tiền cọc|Phí cọc)",
+                    text,
+                    re.I,
+                )
+                if m_dl:
+                    cand_recv = re.sub(r"\s*Copy\s*$", "", m_dl.group(1), flags=re.I).strip()
+                    if len(cand_recv) >= 3 and not re.search(r"^(?:Tài khoản|Ví nhận|Mức cọc)", cand_recv, re.I):
+                        recv_val = cand_recv
+            if recv_val:
                 _put_verified(
                     memory,
                     "wallet_receiver",
@@ -148,7 +159,7 @@ def update_memory(
                 memory["wallet_receiver"] = recv_val
 
             for m_amt in re.finditer(
-                r"(?:Mức cọc|Số tiền cọc|Tiền cọc|Khoản cọc|Đặt cọc|Phí cọc|Phí giữ chỗ|Số tiền cần chuyển)[^\d]{0,40}(\d[\d.,]*)(\s*(?:vnđ|vnd|đ|₫|d(?![a-z])))?",
+                r"(?:Mức cọc quy định|Mức cọc|Số tiền cọc|Tiền cọc|Khoản cọc|Đặt cọc|Phí cọc|Phí giữ chỗ|Số tiền cần chuyển)[^\d]{0,40}(\d[\d.,]*)(\s*(?:vnđ|vnd|đ|₫|d(?![a-z])))?",
                 text,
                 re.I,
             ):
@@ -180,30 +191,23 @@ def update_memory(
             )
 
         m_req = re.search(
-            r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp|yêu cầu|chỉ dẫn)[^\n]*:\s*\n+(.+?)(?=\n\s*[—\-–]{1,3}\s*|\n\s*Cất lại:|$)",
+            r"(?:Tờ dặn|lấy giúp|nhờ bạn|rút giúp|tìm giúp|ghi chú thủ thư|thủ thư dặn)[^\n]*:\s*\n+(.+?)(?=\n\s*[—\-–]{1,3}\s*|\n\s*Cất lại:|$)",
             text,
             re.I | re.DOTALL,
         )
-        req_raw = m_req.group(1).strip() if m_req else ""
-        if not req_raw and re.search(r"Cất lại:", text) and not re.search(
-            r"khay ví|thẻ ví|ngăn thẻ|ngăn kéo|bánh số|hộp kh[oó]a|LC-\d+|quy chế|hồ sơ ấn bản|máy thu ngân|sổ giao dịch|trạm điều khiển|trạm kiểm thẻ",
-            text,
-            re.I,
-        ):
-            m_note = re.search(r"^[^\n]+\n+(.+?)(?=\n+\s*Cất lại:|\s*$)", text.strip(), re.DOTALL)
-            if m_note and 12 <= len(m_note.group(1).strip()) <= 320:
-                req_raw = m_note.group(1).strip()
-        if req_raw:
-            req_clean = re.sub(r"\s+", " ", req_raw).strip()
-            _put_verified(
-                memory,
-                "librarian_request",
-                req_clean,
-                durability="ephemeral",
-                channel="dom_text",
-                step=step,
-                exact_text=req_raw,
-            )
+        if m_req:
+            req_raw = m_req.group(1).strip()
+            if req_raw:
+                req_clean = re.sub(r"\s+", " ", req_raw).strip()
+                _put_verified(
+                    memory,
+                    "librarian_request",
+                    req_clean,
+                    durability="ephemeral",
+                    channel="dom_text",
+                    step=step,
+                    exact_text=req_raw,
+                )
 
     # 2. Nhóm A: Mã tem LC-xx chỉ được nâng cấp vào verified_facts khi có bằng chứng mở khóa đồng
     if not is_cashier_form and not is_ledger_table:
@@ -250,8 +254,12 @@ def update_memory(
     # Khi chạy thực tế qua phòng Mục Lục sang phòng kế: nút mở chốt thành công làm phòng đổi ngay -> nâng cấp từ tried_actions_log
     if events["room_changed"]:
         memory["_m1_unlock_failed"] = False
-        memory["_shelf_triaged"] = False
+        memory["_vision_pick_done"] = False
         memory["_m1_vision_recoveries"] = 0
+        memory.pop("_shelf_triaged", None)
+        vf = memory.get("verified_facts")
+        if isinstance(vf, dict):
+            vf.pop("librarian_request", None)
     if events["room_changed"] and not _has_active_fact(memory, "selected_stamp"):
         prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
         rooms_done = prog.get("rooms_completed") or []

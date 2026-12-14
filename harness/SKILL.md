@@ -25,7 +25,7 @@
 7. Nếu mở chốt báo sai mã (`chưa bật được chốt`): đối chiếu lại ảnh kệ/mô tả `Tờ dặn`, thử ấn bản khớp đúng mô tả hoặc kiểm tra lại `<drawer_digit><XX>`.
 
 ## [CONTEXT: khi_ap]
-1. **KHÔNG bấm cửa đang khoá.** Mở đọc CẢ `Hồ sơ ấn bản` LẪN `Bảng quy chế bảo quản` trong phòng hiện tại (đóng từng cận cảnh sau khi đọc). Tuyệt đối không dùng mốc năm nhớ sẵn.
+1. **KHÔNG bấm cửa đang khoá.** Tên vật phẩm trong phòng có thể thay đổi theo đề — phải mở đọc CẢ cận cảnh thông số ấn bản/hồ sơ LẪN bảng quy chế/hướng dẫn bảo quản hiện diện trong phòng (đóng từng cận cảnh sau khi đọc). Tuyệt đối không dùng mốc năm nhớ sẵn.
 2. Đối chiếu thông số Hồ sơ với Bảng quy chế hiện tại để chọn đúng phương thức bao gói và ngăn tủ (tránh mức bị cấm).
 3. Mở `Trạm điều khiển tủ kính khí áp`: chọn đúng `bao gói`, chờ DOM cập nhật `Ngăn Tủ`, chọn đúng `Ngăn Tủ`.
 4. Khi trùng nút `Xác nhận`, đọc `region` và CHỈ bấm nút thuộc vùng kích hoạt/mở khóa tủ (tránh vùng hủy).

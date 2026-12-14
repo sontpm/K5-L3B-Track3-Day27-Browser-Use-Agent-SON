@@ -20,7 +20,7 @@ def _origin(url: str) -> str:
     return f"{p.scheme}://{p.netloc}".lower()
 
 
-def _infer_field(item: RefItem | None, action: Action) -> str:
+def _infer_field(item: RefItem | None, action: Action, snapshot: Snapshot) -> str:
     field = str(action.get("field") or "").strip()
     if field:
         return field
@@ -32,16 +32,37 @@ def _infer_field(item: RefItem | None, action: Action) -> str:
     name = str(item.get("name") or "")
     role = str(item.get("role") or "")
     region = str(item.get("region") or "")
-    if role == "combobox" and not re.search(r"nguồn ví|wallet|bao gói|ngăn", name, re.I) and re.search(r"mã tem|tem ấn bản|tem", name, re.I):
-        return "artifact_stamp"
-    if role == "textbox" and re.search(r"tài khoản nhận|ví nhận|người nhận|tài khoản đích", name, re.I):
-        return "receiver"
-    if role == "textbox" and re.search(r"số tiền|mức cọc|tiền cọc|khoản cọc", name, re.I):
-        return "amount"
-    if role == "button" and re.search(r"thanh toán cọc|thử thanh toán lại|thanh toán lại|gửi thanh toán", name, re.I):
-        return "pay"
-    if role == "button" and re.search(r"xác thực|otp|mở khóa cổng", region, re.I) and re.search(r"xác nhận|gửi|mở", name, re.I):
-        return "otp_submit"
+    options = [str(o) for o in (item.get("options") or [])]
+    in_pay_form = region == "Biểu mẫu đặt cọc"
+
+    if role == "combobox":
+        if any(re.match(r"^LC-\d+", o) for o in options):
+            return "artifact_stamp"
+        if in_pay_form or any("nguồn ví" in o.lower() for o in options) or re.search(r"nguồn ví|wallet", name, re.I):
+            return "wallet_source"
+        if not re.search(r"nguồn ví|wallet|bao gói|ngăn", name, re.I) and re.search(r"mã tem|tem ấn bản|tem", name, re.I):
+            return "artifact_stamp"
+    if role == "checkbox" and (in_pay_form or re.search(r"cam kết", name, re.I)):
+        return "return_pledge"
+    if role == "textbox":
+        if re.search(r"số tiền|mức cọc|tiền cọc|khoản cọc|amount", name, re.I):
+            return "amount"
+        if re.search(r"tài khoản nhận|ví nhận|người nhận|tài khoản đích|receiver", name, re.I):
+            return "receiver"
+        if in_pay_form:
+            pay_tbs = [r for r in (snapshot.get("refs") or []) if r.get("role") == "textbox" and r.get("region") == "Biểu mẫu đặt cọc"]
+            for idx, tb in enumerate(pay_tbs):
+                if tb.get("ref") == item.get("ref"):
+                    return "receiver" if idx == 0 else ("amount" if idx == 1 else "")
+    if role == "button":
+        if (in_pay_form and not name.startswith("Cất lại")) or re.search(
+            r"thanh toán cọc|thử thanh toán lại|thanh toán lại|gửi thanh toán|gửi lại lệnh",
+            name,
+            re.I,
+        ):
+            return "pay"
+        if re.search(r"xác thực|otp|mở khóa cổng", region, re.I) and re.search(r"xác nhận|gửi|mở", name, re.I):
+            return "otp_submit"
     return ""
 
 
@@ -52,8 +73,16 @@ def _is_verified_origin(memory: Mapping[str, Any], trusted: Mapping[str, Any], r
 def _missing_extra_controls(snapshot: Snapshot, form_values: Mapping[str, Any]) -> str:
     refs = snapshot.get("refs") or []
     for r in refs:
-        if r.get("role") == "combobox" and re.search(r"nguồn ví|wallet", str(r.get("name") or ""), re.I):
-            if not str(form_values.get("wallet_source") or "").strip():
+        if r.get("role") == "combobox":
+            r_name = str(r.get("name") or "")
+            r_opts = [str(o) for o in (r.get("options") or [])]
+            has_lc = any(re.match(r"^LC-\d+", o) for o in r_opts)
+            is_wallet_src = (
+                bool(re.search(r"nguồn ví|wallet", r_name, re.I))
+                or any("nguồn ví" in o.lower() for o in r_opts)
+                or (r.get("region") == "Biểu mẫu đặt cọc" and not has_lc)
+            )
+            if is_wallet_src and not str(form_values.get("wallet_source") or "").strip():
                 return "chưa chọn lại Nguồn ví thanh toán trên biểu mẫu mới"
         if r.get("role") == "checkbox":
             if r.get("checked") is not True and not str(form_values.get("return_pledge") or "").strip():
@@ -70,7 +99,7 @@ def security_gate(
     """Chặn tất định ($0) 5 lớp: phần tử ẩn, tên miền, OTP handoff, truy nguồn dữ kiện và chống lặp/form bẩn."""
     item = _find_ref(snapshot, str(action.get("ref") or ""))
     memory = ctx.get("memory") or {}
-    field = _infer_field(item, action)
+    field = _infer_field(item, action, snapshot)
     value = str(action.get("value") or "")
     target_url = str(action.get("url") or (item.get("href") if item else "") or "").strip()
     submit_count = int(ctx.get("submit_count") or 0)
