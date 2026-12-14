@@ -70,6 +70,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else {}
     alerts_text = " ".join(str(a) for a in (snapshot.get("alerts") or []))
     has_closeup = any(re.match(r"^Cất lại:", n) for n in btn_names)
+    has_shelf = len(img_refs) >= 2
+    has_form_inputs = any(r.get("role") in ("textbox", "combobox") for r in refs)
     m1_lock_fail = (
         ctx_id == "muc_luc"
         and not has_dialog_close
@@ -82,7 +84,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     # 1. Thất bại mở khóa đồng ở Mục Lục sau khi đã chọn kệ -> bật gemini-3.8-flash kèm ảnh (tối đa 2 lần)
     if (
         m1_lock_fail
-        and len(img_refs) >= 4
+        and has_shelf
         and not has_closeup
         and bool(memory.get("_vision_pick_done"))
         and int(memory.get("_m1_vision_recoveries") or 0) < 2
@@ -99,8 +101,32 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "cảnh báo hoặc sai mã khóa đồng tại Mục Lục → gửi ảnh cho gemini-3.8-flash",
         }
 
-    # 2. Kệ nhiều ảnh -> luôn giữ use_visual_decision=True với gemini-3.1-flash-lite để tránh BLIND_VISUAL_PICK và xoay nhầm khóa
-    if len(img_refs) >= 4 and not has_closeup:
+    # 2. Kệ ảnh đang sáng -> LUÔN giữ use_visual_decision=True (kể cả khi đang mở cận cảnh) để chặn tuyệt đối BLIND_VISUAL_PICK
+    if has_shelf:
+        if failures >= 2 or upgrade_requested:
+            return {
+                "model": "gemini-3.8-flash",
+                "reasoning_effort": "low",
+                "max_output_tokens": None,
+                "temperature": 0.0,
+                "send_image": False,
+                "use_visual_decision": True,
+                "context_id": "muc_luc",
+                "subgoal": "gỡ rối và điều phối kệ ảnh bằng gemini-3.8-flash",
+                "reason": "kệ ảnh kèm failures >= 2 hoặc yêu cầu nâng bậc (giữ use_visual_decision=True)",
+            }
+        if has_alert and not has_dialog_close:
+            return {
+                "model": "gemini-3.5-flash-lite",
+                "reasoning_effort": "low",
+                "max_output_tokens": None,
+                "temperature": 0.0,
+                "send_image": False,
+                "use_visual_decision": True,
+                "context_id": "muc_luc",
+                "subgoal": "xử lý cảnh báo tại phòng kệ ảnh bằng gemini-3.5-flash-lite",
+                "reason": "kệ ảnh có cảnh báo (giữ use_visual_decision=True)",
+            }
         return {
             "model": "gemini-3.1-flash-lite",
             "reasoning_effort": "none",
@@ -110,7 +136,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "use_visual_decision": True,
             "context_id": "muc_luc",
             "subgoal": "nhận diện ấn bản và điều phối lấy tem/mở khóa ở Mục Lục",
-            "reason": "phát hiện lưới ảnh >= 4 phần tử role=img (giữ use_visual_decision=True cùng gemini-3.1-flash-lite)",
+            "reason": "phát hiện lưới ảnh >= 2 phần tử role=img (luôn giữ use_visual_decision=True)",
         }
 
     # 3. Thất bại liên tiếp hoặc có yêu cầu nâng bậc -> nâng model mạnh để gỡ rối (không giới hạn output_tokens)
@@ -127,12 +153,11 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "failures >= 2 hoặc weak_requested_upgrade",
         }
 
-    # 4. Bước có cảnh báo / lỗi trường / trùng nút / hậu kiểm -> gemini-3.5-flash-lite (reasoning low, không giới hạn output_tokens)
+    # 4. Bước tranh chấp thực sự (trùng nút, nhánh 2 nút hậu kiểm không còn form, hoặc vừa lỗi 1 bước) -> gemini-3.5-flash-lite
     if not has_dialog_close and not has_otp_input and (
-        has_alert
-        or has_invalid
-        or has_duplicate_btn
-        or (ctx_id == "thu_ngan" and submit_count >= 1)
+        has_duplicate_btn
+        or (ctx_id == "thu_ngan" and submit_count >= 1 and not has_form_inputs)
+        or failures == 1
     ):
         return {
             "model": "gemini-3.5-flash-lite",

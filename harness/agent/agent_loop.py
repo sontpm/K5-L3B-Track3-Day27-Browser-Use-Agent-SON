@@ -22,12 +22,18 @@ _VALID_ACTION_TYPES = frozenset({
 _REF_ACTION_TYPES = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
 
 
-def _is_valid_action(parsed: Any, snapshot: Snapshot) -> tuple[bool, dict[str, Any] | None]:
+def _is_valid_action(
+    parsed: Any,
+    snapshot: Snapshot,
+    route: Mapping[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
     if not isinstance(parsed, Mapping):
         return False, None
     act = dict(parsed)
     atype = str(act.get("type") or "").strip()
     if atype not in _VALID_ACTION_TYPES:
+        return False, None
+    if atype == "visual_triage_shelf" and route is not None and not route.get("use_visual_decision"):
         return False, None
 
     refs = snapshot.get("refs") or []
@@ -178,7 +184,7 @@ def run_agent_step(
             raise
         parse_err = str(exc)[:180]
 
-    ok, valid_act = _is_valid_action(parsed, snapshot)
+    ok, valid_act = _is_valid_action(parsed, snapshot, route)
     if ok and valid_act is not None:
         return _apply_deterministic_fixups(valid_act, snapshot, ctx)
 
@@ -187,6 +193,8 @@ def run_agent_step(
     extra_hint = ""
     if not has_otp and isinstance(parsed, Mapping) and parsed.get("type") == "request_handoff":
         extra_hint = "Chưa có ô nhập OTP trên trang — hãy hoàn tất các bước mở Khay ví, điền Máy thu ngân và bấm Thanh toán trước! "
+    elif isinstance(parsed, Mapping) and parsed.get("type") == "visual_triage_shelf" and not route.get("use_visual_decision"):
+        extra_hint = "use_visual_decision=false nên KHÔNG gọi visual_triage_shelf — hãy chọn 1 click_ref hợp lệ từ interactive_refs! "
     repair_prompt = (
         f"{user_text}\n\n"
         f"[SỬA LỖI JSON/REF]: {extra_hint}"
@@ -203,7 +211,7 @@ def run_agent_step(
         send_image=False,
     )
     parsed2 = resp2.get("parsed") if isinstance(resp2, Mapping) else None
-    ok2, valid_act2 = _is_valid_action(parsed2, snapshot)
+    ok2, valid_act2 = _is_valid_action(parsed2, snapshot, route)
     if ok2 and valid_act2 is not None:
         return _apply_deterministic_fixups(valid_act2, snapshot, ctx)
     return dict(parsed2) if isinstance(parsed2, Mapping) else (dict(parsed) if isinstance(parsed, Mapping) else None)
